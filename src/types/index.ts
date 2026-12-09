@@ -28,7 +28,7 @@ export interface RunSession {
     endedAt: number; // timestamp ms
     durationSeconds: number;
     distanceMeters: number;
-    avgPaceSecondPerKm: number | null;
+    avgPaceSecondsPerKm: number | null;
     targetMinPace: number;
     targetMaxPace: number;
 }
