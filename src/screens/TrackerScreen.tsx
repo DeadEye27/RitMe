@@ -3,6 +3,7 @@ import {
   Alert,
   StyleSheet,
   Text,
+  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
@@ -14,16 +15,108 @@ import {
   saveTargetPace,
 } from '../storage/preferences';
 import { saveRunSession } from '../storage/database';
-import { PaceCalculator } from '../services/paceCalculator';
-import { PaceAlertEngine } from '../services/paceAlertEngine';
-import { triggerPaceFeedback } from '../services/feedback';
+import {
+  startBackgroundTracking,
+  stopBackgroundTracking,
+  subscribeToTracking,
+} from '../services/backgroundLocationTask';
 import {
   calculatePaceSecondsPerKm,
   formatDuration,
   formatPace,
 } from '../utils/pace';
 
-const PACE_STEP_SECONDS = 5;
+const PACE_STEP_SECONDS = 1;
+
+interface PaceControlRowProps {
+  label: string;
+  valueSeconds: number;
+  disabled: boolean;
+  onChangeSeconds: (nextSeconds: number) => void;
+}
+
+function PaceControlRow({
+  label,
+  valueSeconds,
+  disabled,
+  onChangeSeconds,
+}: PaceControlRowProps) {
+  const formatMin = (sec: number) => Math.floor(sec / 60).toString();
+  const formatSec = (sec: number) => (sec % 60).toString().padStart(2, '0');
+
+  const [minText, setMinText] = useState(formatMin(valueSeconds));
+  const [secText, setSecText] = useState(formatSec(valueSeconds));
+
+  // Sinkronkan tampilan kotak input setiap kali nilai valid berubah
+  useEffect(() => {
+    setMinText(formatMin(valueSeconds));
+    setSecText(formatSec(valueSeconds));
+  }, [valueSeconds]);
+
+  const commitValue = () => {
+    const m = parseInt(minText, 10);
+    const s = parseInt(secText, 10);
+
+    // Tolak jika kosong atau detik di luar rentang 0-59
+    if (Number.isNaN(m) || Number.isNaN(s) || s < 0 || s > 59) {
+      setMinText(formatMin(valueSeconds));
+      setSecText(formatSec(valueSeconds));
+      return;
+    }
+
+    onChangeSeconds(m * 60 + s);
+    // Kembalikan sementara; jika validasi di parent lolos, useEffect akan memperbarui
+    setMinText(formatMin(valueSeconds));
+    setSecText(formatSec(valueSeconds));
+  };
+
+  return (
+    <View style={styles.targetRow}>
+      <Text style={styles.targetName}>{label}</Text>
+      <View style={styles.stepper}>
+        <TouchableOpacity
+          style={styles.stepBtn}
+          onPress={() => onChangeSeconds(valueSeconds - PACE_STEP_SECONDS)}
+          disabled={disabled}
+        >
+          <Text style={styles.stepBtnText}>-</Text>
+        </TouchableOpacity>
+
+        <View style={styles.timeInputGroup}>
+          <TextInput
+            style={styles.timePartInput}
+            value={minText}
+            onChangeText={(v) => setMinText(v.replace(/[^0-9]/g, ''))}
+            onEndEditing={commitValue}
+            editable={!disabled}
+            keyboardType="number-pad"
+            maxLength={2}
+            selectTextOnFocus
+          />
+          <Text style={styles.colon}>:</Text>
+          <TextInput
+            style={styles.timePartInput}
+            value={secText}
+            onChangeText={(v) => setSecText(v.replace(/[^0-9]/g, ''))}
+            onEndEditing={commitValue}
+            editable={!disabled}
+            keyboardType="number-pad"
+            maxLength={2}
+            selectTextOnFocus
+          />
+        </View>
+
+        <TouchableOpacity
+          style={styles.stepBtn}
+          onPress={() => onChangeSeconds(valueSeconds + PACE_STEP_SECONDS)}
+          disabled={disabled}
+        >
+          <Text style={styles.stepBtnText}>+</Text>
+        </TouchableOpacity>
+      </View>
+    </View>
+  );
+}
 
 export default function TrackerScreen() {
   const [targetPace, setTargetPace] = useState<TargetPace>(DEFAULT_TARGET_PACE);
@@ -33,32 +126,53 @@ export default function TrackerScreen() {
   const [durationSeconds, setDurationSeconds] = useState(0);
   const [zone, setZone] = useState<PaceZoneStatus>('IDLE');
 
-  // Ref untuk menyimpan instance engine & resource tanpa memicu re-render
-  const calculatorRef = useRef(new PaceCalculator());
-  const alertEngineRef = useRef(new PaceAlertEngine());
-  const locationSubRef = useRef<Location.LocationSubscription | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const startedAtRef = useRef<number>(0);
 
-  // Muat preferensi terakhir saat layar pertama kali dibuka
   useEffect(() => {
     loadTargetPace().then(setTargetPace);
 
+    const unsubscribe = subscribeToTracking((snap) => {
+      setIsRunning(snap.isRunning);
+      setCurrentPace(snap.currentPaceSecondsPerKm);
+      setDistanceMeters(snap.distanceMeters);
+      setZone(snap.zone);
+      startedAtRef.current = snap.startedAt;
+    });
+
     return () => {
-      locationSubRef.current?.remove();
+      unsubscribe();
       if (timerRef.current) clearInterval(timerRef.current);
     };
   }, []);
 
-  const updateTarget = (key: keyof TargetPace, delta: number) => {
-    if (isRunning) return; // Kunci pengaturan saat sedang berlari
+  useEffect(() => {
+    if (isRunning && startedAtRef.current > 0) {
+      timerRef.current = setInterval(() => {
+        setDurationSeconds(Math.floor((Date.now() - startedAtRef.current) / 1000));
+      }, 1000);
+    } else {
+      if (timerRef.current) {
+        clearInterval(timerRef.current);
+        timerRef.current = null;
+      }
+      setDurationSeconds(0);
+    }
+
+    return () => {
+      if (timerRef.current) clearInterval(timerRef.current);
+    };
+  }, [isRunning]);
+
+  const setTargetValue = (key: keyof TargetPace, nextSeconds: number) => {
+    if (isRunning) return;
 
     setTargetPace((prev) => {
-      const next = { ...prev, [key]: prev[key] + delta };
-      // Validasi batas agar tidak saling tumpang tindih
+      const next = { ...prev, [key]: nextSeconds };
       if (next.minSecondsPerKm < 120) return prev; // Minimal 2:00 /km
       if (next.minSecondsPerKm >= next.maxSecondsPerKm) return prev;
       if (next.maxSecondsPerKm >= next.walkingCutoffSecondsPerKm) return prev;
+      if (next.walkingCutoffSecondsPerKm > 1800) return prev; // Maksimal 30:00 /km
 
       saveTargetPace(next);
       return next;
@@ -66,8 +180,8 @@ export default function TrackerScreen() {
   };
 
   const handleStart = async () => {
-    const { status } = await Location.requestForegroundPermissionsAsync();
-    if (status !== 'granted') {
+    const fg = await Location.requestForegroundPermissionsAsync();
+    if (fg.status !== 'granted') {
       Alert.alert(
         'Izin Lokasi Diperlukan',
         'RitMe membutuhkan akses GPS untuk menghitung current pace Anda.'
@@ -75,88 +189,59 @@ export default function TrackerScreen() {
       return;
     }
 
-    calculatorRef.current.reset();
-    alertEngineRef.current.reset();
-    setCurrentPace(null);
-    setDistanceMeters(0);
-    setDurationSeconds(0);
-    setZone('IDLE');
+    const bg = await Location.requestBackgroundPermissionsAsync();
+    if (bg.status !== 'granted') {
+      Alert.alert(
+        'Izin Lokasi Latar Belakang',
+        'Aktifkan izin lokasi "Izinkan sepanjang waktu" agar RitMe tetap berjalan saat layar dimatikan.'
+      );
+      return;
+    }
 
-    const now = Date.now();
-    startedAtRef.current = now;
-    setIsRunning(true);
-
-    // Timer durasi setiap 1 detik
-    timerRef.current = setInterval(() => {
-      setDurationSeconds(Math.floor((Date.now() - startedAtRef.current) / 1000));
-    }, 1000);
-
-    // Ambil snapshot targetPace saat mulai lari
-    const activeTarget = targetPace;
-
-    locationSubRef.current = await Location.watchPositionAsync(
-      {
-        accuracy: Location.Accuracy.BestForNavigation,
-        timeInterval: 1000,
-        distanceInterval: 1,
-      },
-      (loc) => {
-        const result = calculatorRef.current.addPoint({
-          latitude: loc.coords.latitude,
-          longitude: loc.coords.longitude,
-          timestamp: loc.timestamp,
-          accuracy: loc.coords.accuracy,
-          speed: loc.coords.speed,
-        });
-
-        setCurrentPace(result.currentPaceSecondsPerKm);
-        setDistanceMeters(result.totalDistanceMeters);
-
-        const evaluation = alertEngineRef.current.evaluate(
-          result.currentPaceSecondsPerKm,
-          activeTarget,
-          loc.timestamp
-        );
-        setZone(evaluation.zone);
-
-        if (evaluation.action !== 'NONE') {
-          triggerPaceFeedback(evaluation.action);
-        }
-      }
-    );
+    await startBackgroundTracking(targetPace);
   };
 
   const handleStop = async () => {
-    locationSubRef.current?.remove();
-    locationSubRef.current = null;
+    // 1. Hentikan timer & paksa reset angka durasi ke 00:00 lebih dulu
     if (timerRef.current) {
       clearInterval(timerRef.current);
       timerRef.current = null;
     }
-
-    const endedAt = Date.now();
-    const finalDuration = Math.floor((endedAt - startedAtRef.current) / 1000);
-    const avgPace = calculatePaceSecondsPerKm(distanceMeters, finalDuration);
-
+    const fallbackStart = startedAtRef.current;
+    startedAtRef.current = 0;
+    setDurationSeconds(0);
     setIsRunning(false);
-    setZone('IDLE');
 
-    // Simpan ke SQLite jika durasi minimal 5 detik
-    if (finalDuration >= 5) {
-      await saveRunSession({
-        startedAt: startedAtRef.current,
-        endedAt,
-        durationSeconds: finalDuration,
-        distanceMeters,
-        avgPaceSecondsPerKm: avgPace,
-        targetMinPace: targetPace.minSecondsPerKm,
-        targetMaxPace: targetPace.maxSecondsPerKm,
-      });
-
-      Alert.alert(
-        'Sesi Disimpan',
-        `Jarak: ${(distanceMeters / 1000).toFixed(2)} km\nDurasi: ${formatDuration(finalDuration)}\nAvg Pace: ${formatPace(avgPace)} /km`
+    // 2. Hentikan background service & simpan sesi
+    try {
+      const finalSnap = await stopBackgroundTracking();
+      const sessionStart = finalSnap.startedAt || fallbackStart;
+      const endedAt = Date.now();
+      const finalDuration =
+        sessionStart > 0 ? Math.floor((endedAt - sessionStart) / 1000) : 0;
+      const avgPace = calculatePaceSecondsPerKm(
+        finalSnap.distanceMeters,
+        finalDuration
       );
+
+      if (finalDuration >= 5) {
+        await saveRunSession({
+          startedAt: sessionStart,
+          endedAt,
+          durationSeconds: finalDuration,
+          distanceMeters: finalSnap.distanceMeters,
+          avgPaceSecondsPerKm: avgPace,
+          targetMinPace: targetPace.minSecondsPerKm,
+          targetMaxPace: targetPace.maxSecondsPerKm,
+        });
+
+        Alert.alert(
+          'Sesi Disimpan',
+          `Jarak: ${(finalSnap.distanceMeters / 1000).toFixed(2)} km\nDurasi: ${formatDuration(finalDuration)}\nAvg Pace: ${formatPace(avgPace)} /km`
+        );
+      }
+    } catch (err) {
+      console.warn('Gagal menghentikan background tracking:', err);
     }
   };
 
@@ -193,70 +278,24 @@ export default function TrackerScreen() {
       <View style={[styles.targetCard, isRunning && styles.disabledCard]}>
         <Text style={styles.sectionLabel}>Target Pace & Walking Cutoff</Text>
 
-        <View style={styles.targetRow}>
-          <Text style={styles.targetName}>Tercepat (Min)</Text>
-          <View style={styles.stepper}>
-            <TouchableOpacity
-              style={styles.stepBtn}
-              onPress={() => updateTarget('minSecondsPerKm', -PACE_STEP_SECONDS)}
-              disabled={isRunning}
-            >
-              <Text style={styles.stepBtnText}>-</Text>
-            </TouchableOpacity>
-            <Text style={styles.targetVal}>{formatPace(targetPace.minSecondsPerKm)}</Text>
-            <TouchableOpacity
-              style={styles.stepBtn}
-              onPress={() => updateTarget('minSecondsPerKm', PACE_STEP_SECONDS)}
-              disabled={isRunning}
-            >
-              <Text style={styles.stepBtnText}>+</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-
-        <View style={styles.targetRow}>
-          <Text style={styles.targetName}>Terlambat (Max)</Text>
-          <View style={styles.stepper}>
-            <TouchableOpacity
-              style={styles.stepBtn}
-              onPress={() => updateTarget('maxSecondsPerKm', -PACE_STEP_SECONDS)}
-              disabled={isRunning}
-            >
-              <Text style={styles.stepBtnText}>-</Text>
-            </TouchableOpacity>
-            <Text style={styles.targetVal}>{formatPace(targetPace.maxSecondsPerKm)}</Text>
-            <TouchableOpacity
-              style={styles.stepBtn}
-              onPress={() => updateTarget('maxSecondsPerKm', PACE_STEP_SECONDS)}
-              disabled={isRunning}
-            >
-              <Text style={styles.stepBtnText}>+</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-
-        <View style={styles.targetRow}>
-          <Text style={styles.targetName}>Batas Jalan</Text>
-          <View style={styles.stepper}>
-            <TouchableOpacity
-              style={styles.stepBtn}
-              onPress={() => updateTarget('walkingCutoffSecondsPerKm', -15)}
-              disabled={isRunning}
-            >
-              <Text style={styles.stepBtnText}>-</Text>
-            </TouchableOpacity>
-            <Text style={styles.targetVal}>
-              {formatPace(targetPace.walkingCutoffSecondsPerKm)}
-            </Text>
-            <TouchableOpacity
-              style={styles.stepBtn}
-              onPress={() => updateTarget('walkingCutoffSecondsPerKm', 15)}
-              disabled={isRunning}
-            >
-              <Text style={styles.stepBtnText}>+</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
+        <PaceControlRow
+          label="Tercepat (Min)"
+          valueSeconds={targetPace.minSecondsPerKm}
+          disabled={isRunning}
+          onChangeSeconds={(val) => setTargetValue('minSecondsPerKm', val)}
+        />
+        <PaceControlRow
+          label="Terlambat (Max)"
+          valueSeconds={targetPace.maxSecondsPerKm}
+          disabled={isRunning}
+          onChangeSeconds={(val) => setTargetValue('maxSecondsPerKm', val)}
+        />
+        <PaceControlRow
+          label="Batas Jalan"
+          valueSeconds={targetPace.walkingCutoffSecondsPerKm}
+          disabled={isRunning}
+          onChangeSeconds={(val) => setTargetValue('walkingCutoffSecondsPerKm', val)}
+        />
       </View>
 
       {/* Tombol Start / Stop */}
@@ -371,13 +410,27 @@ const styles = StyleSheet.create({
     fontSize: 18,
     fontWeight: '700',
   },
-  targetVal: {
+  timeInputGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#0F172A',
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  timePartInput: {
     color: '#FFFFFF',
     fontSize: 16,
     fontWeight: '600',
-    minWidth: 48,
+    width: 26,
+    paddingVertical: 2,
     textAlign: 'center',
     fontVariant: ['tabular-nums'],
+  },
+  colon: {
+    color: '#94A3B8',
+    fontSize: 16,
+    fontWeight: '700',
   },
   mainBtn: {
     paddingVertical: 18,
